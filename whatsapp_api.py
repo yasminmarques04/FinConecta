@@ -1,5 +1,6 @@
 import os
 import re
+import hmac
 from datetime import date
 from functools import wraps
 from flask import Flask, request, jsonify
@@ -8,7 +9,7 @@ from finconecta import database as db
 from finconecta.qualidade import numero_br
 
 app = Flask(__name__)
-API_TOKEN = os.environ.get("FINCONECTA_API_TOKEN", "")
+API_TOKEN = os.environ.get("FINCONECTA_API_TOKEN", "").strip()
 ALLOWED_PHONES = {
     re.sub(r"\D", "", item)
     for item in os.environ.get("FINCONECTA_ALLOWED_PHONES", "").split(",")
@@ -24,17 +25,19 @@ def money(value):
 def require_auth(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        supplied = request.headers.get("X-API-Key", "")
+        # Remove espaços acidentais e compara em tempo constante.
+        supplied = (request.headers.get("X-API-Key") or "").strip()
 
-        if not API_TOKEN or supplied != API_TOKEN:
-            return jsonify({"error": "Não autorizado."}), 401
+        if not API_TOKEN or not supplied or not hmac.compare_digest(supplied, API_TOKEN):
+            app.logger.warning(
+                "Autenticacao recusada: token_configurado=%s, token_recebido=%s, tamanho_recebido=%s",
+                bool(API_TOKEN), bool(supplied), len(supplied)
+            )
+            return jsonify({"error": "Não autorizado. Confira o cabeçalho X-API-Key."}), 401
 
         return fn(*args, **kwargs)
 
     return wrapper
-
-
-
 
 # Confirmações pendentes ficam em memória durante a execução da API.
 # Se a API reiniciar, a confirmação pendente é descartada sem gravar a operação.
@@ -104,6 +107,7 @@ def _executar_acao(action):
 # Estado de conversas: mantém os dados entre as mensagens enquanto a API estiver ligada.
 CONVERSATION_STATES = {}
 MENU_CONTEXTS = {}
+MENU_VIEWS = {}
 
 
 def _categorias_texto(tipo):
@@ -351,14 +355,14 @@ def _menu_principal():
         "2️⃣ Receitas\n"
         "3️⃣ Despesas\n"
         "4️⃣ Dívidas\n\n"
-        "📈 *ANÁLISES E CONHECIMENTO*\n\n"
-        "8️⃣ Planejamento financeiro\n"
-        "9️⃣ Relatórios\n"
-        "🔟 Educação financeira\n"
-        "1️⃣1️⃣ Dicas inteligentes\n\n"
+        "📈 *PLANEJAMENTO E CONHECIMENTO*\n\n"
+        "5️⃣ Planejamento financeiro\n"
+        "6️⃣ Relatórios\n"
+        "7️⃣ Educação financeira\n"
+        "8️⃣ Dicas inteligentes\n\n"
         "⚙️ *OUTRAS OPÇÕES*\n\n"
-        "1️⃣2️⃣ Backup\n\n"
-        "0️⃣ Ajuda / Menu principal"
+        "9️⃣ Backup\n\n"
+        "Digite *menu* para voltar a esta tela."
     )
 
 
@@ -554,14 +558,14 @@ def _relatorio_financeiro():
 
 
 def _educacao_financeira():
-    return _menu_modulo(
-        "📚 Educação financeira",
+    return (
+        "📚 *EDUCAÇÃO FINANCEIRA*\n\n"
         "Escolha um assunto:\n\n"
         "1️⃣ Regra 50/30/20\n"
         "2️⃣ Reserva de emergência\n"
         "3️⃣ Juros e dívidas\n"
         "4️⃣ Organização do orçamento\n\n"
-        "Digite o número do assunto ou 0 para voltar."
+        "0️⃣ Voltar ao menu principal"
     )
 
 
@@ -577,13 +581,15 @@ def _conteudo_educacao(opcao):
               "Registre receitas e despesas, confira os gastos periodicamente e separe despesas fixas, variáveis e compromissos futuros. Um orçamento realista precisa considerar datas de vencimento.")
     }
     titulo, texto = conteudos[opcao]
-    return f"{titulo}\n\n{texto}\n\n0️⃣ Voltar ao menu principal"
+    # A opção de retorno é acrescentada pelo fluxo que chama esta função.
+    return f"{titulo}\n\n{texto}"
 
 
 def _dicas_inteligentes():
     ano, mes = _mes_atual()
     receitas, despesas, dividas, pendentes = db.resumo_mes(ano, mes)
-    dicas = ["💡 *DICAS INTELIGENTES*"]
+    # O título é acrescentado por _menu_modulo(); não repetir aqui.
+    dicas = []
     if receitas <= 0 and despesas <= 0:
         dicas.append("Cadastre suas receitas e despesas para receber orientações baseadas na sua movimentação.")
     else:
@@ -624,12 +630,45 @@ def process_command(phone, message):
     text = (message or '').strip()
     low = text.casefold()
 
-    # Zero sempre retorna ao menu principal, inclusive durante cadastros,
-    # seleções e confirmações pendentes.
-    if low == '0':
+    # "menu" sempre retorna diretamente ao menu principal.
+    if low in ('menu', 'início', 'inicio'):
         CONVERSATION_STATES.pop(phone, None)
         PENDING_ACTIONS.pop(phone, None)
         MENU_CONTEXTS.pop(phone, None)
+        MENU_VIEWS.pop(phone, None)
+        return _menu_principal()
+
+    # Zero volta uma etapa, sem gravar operações em andamento.
+    if low == '0':
+        if PENDING_ACTIONS.pop(phone, None):
+            CONVERSATION_STATES.pop(phone, None)
+            section = MENU_CONTEXTS.get(phone)
+            if section in ('receita', 'despesa', 'divida'):
+                MENU_VIEWS[phone] = 'menu'
+                return "❎ Operação cancelada. Nenhuma alteração foi realizada.\n\n" + _menu_secao(section)
+            MENU_CONTEXTS.pop(phone, None)
+            MENU_VIEWS.pop(phone, None)
+            return "❎ Operação cancelada. Nenhuma alteração foi realizada.\n\n" + _menu_principal()
+
+        state = CONVERSATION_STATES.pop(phone, None)
+        section = MENU_CONTEXTS.get(phone)
+        if section == 'educacao_conteudo':
+            MENU_CONTEXTS[phone] = 'educacao'
+            return _educacao_financeira()
+        if section == 'educacao':
+            MENU_CONTEXTS.pop(phone, None)
+            return _menu_principal()
+        if section in ('receita', 'despesa', 'divida'):
+            view = MENU_VIEWS.get(phone, 'menu')
+            if state or view in ('detail', 'selection', 'flow'):
+                MENU_VIEWS[phone] = 'menu'
+                prefix = "↩️ Etapa cancelada. Nenhuma alteração foi gravada.\n\n" if state else ""
+                return prefix + _menu_secao(section)
+            MENU_CONTEXTS.pop(phone, None)
+            MENU_VIEWS.pop(phone, None)
+            return _menu_principal()
+        MENU_CONTEXTS.pop(phone, None)
+        MENU_VIEWS.pop(phone, None)
         return _menu_principal()
 
     if low in ('sim','confirmar','confirmo'):
@@ -644,13 +683,6 @@ def process_command(phone, message):
     if phone in PENDING_ACTIONS:
         return 'Existe uma operação aguardando confirmação. Responda *SIM* ou *NÃO*.'
 
-    # "menu" retorna à primeira tela; 0 volta conforme a seção atual.
-    if low in ('menu', 'início', 'inicio'):
-        CONVERSATION_STATES.pop(phone, None)
-        PENDING_ACTIONS.pop(phone, None)
-        MENU_CONTEXTS.pop(phone, None)
-        return _menu_principal()
-
     # Seleção numerada: a API resolve o ID real internamente.
     selection = CONVERSATION_STATES.get(phone)
     if selection and selection.get("step") == "selecionar_registro":
@@ -664,6 +696,7 @@ def process_command(phone, message):
         tipo, acao = selection["tipo"], selection["acao"]
         real_id = int(current["id"])
         CONVERSATION_STATES.pop(phone, None)
+        MENU_VIEWS[phone] = 'flow'
 
         if tipo in ("receita", "despesa"):
             if acao == "editar":
@@ -695,8 +728,8 @@ def process_command(phone, message):
 
     # Escolhas do submenu de Educação Financeira.
     if MENU_CONTEXTS.get(phone) == 'educacao' and low in ('1', '2', '3', '4'):
-        MENU_CONTEXTS.pop(phone, None)
-        return _conteudo_educacao(low)
+        MENU_CONTEXTS[phone] = 'educacao_conteudo'
+        return _conteudo_educacao(low) + "\n\n0️⃣ Voltar para Educação Financeira"
 
     # Respostas de etapas em andamento são processadas antes de novos comandos.
     if phone in CONVERSATION_STATES:
@@ -707,12 +740,14 @@ def process_command(phone, message):
     section = MENU_CONTEXTS.get(phone)
     if section and low in ('1', '2', '3', '4'):
         if low == '1':
+            MENU_VIEWS[phone] = 'detail'
             if section == 'receita':
                 return _consulta_movimentacoes('receita', today)
             if section == 'despesa':
                 return _consulta_movimentacoes('despesa', today)
             return _consulta_dividas()
         if low == '2' and section in ('receita', 'despesa'):
+            MENU_VIEWS[phone] = 'flow'
             CONVERSATION_STATES[phone] = {
                 'flow': 'movimento', 'step': 'descricao_movimento',
                 'tipo': section, 'data': {}
@@ -721,6 +756,7 @@ def process_command(phone, message):
             return f'Vamos cadastrar uma {titulo}.\n\nQual é a descrição?'
 
         if section == 'divida' and low == '2':
+            MENU_VIEWS[phone] = 'flow'
             CONVERSATION_STATES[phone] = {'flow': 'divida', 'step': 'credor', 'data': {}}
             return 'Vamos cadastrar uma dívida.\n\nQuem é o credor?'
         if section == 'divida' and low in ('3', '4'):
@@ -738,6 +774,7 @@ def process_command(phone, message):
         if registros is not None:
 
             if not registros:
+                MENU_VIEWS[phone] = 'menu'
                 return 'Não há lançamentos cadastrados.\n\n' + _menu_secao(section)
 
             linhas = [f'📋 *{titulo} — SELECIONE O LANÇAMENTO*', '━━━━━━━━━━━━━━━━━━']
@@ -747,6 +784,7 @@ def process_command(phone, message):
                 else:
                     linhas.append(f"{indice}️⃣ *{item['descricao']}* — {money(item['valor'])}\n   {_formatar_data(item['data'])}")
             linhas.extend(['', 'Digite o número do lançamento desejado.', '0️⃣ Voltar para ' + titulo.title()])
+            MENU_VIEWS[phone] = 'selection'
             CONVERSATION_STATES[phone] = {
                 'flow': 'selecao_registro', 'step': 'selecionar_registro',
                 'tipo': section, 'acao': acao, 'registros': registros[:15]
@@ -759,9 +797,8 @@ def process_command(phone, message):
 
     opcoes_principais = {
         '1': 'resumo', '2': 'receitas', '3': 'despesas', '4': 'dívidas',
-        '5': 'cadastrar_receita', '6': 'cadastrar_despesa',
-        '7': 'cadastrar_divida', '8': 'planejamento', '9': 'relatorios',
-        '10': 'educacao', '11': 'dicas', '12': 'backup'
+        '5': 'planejamento', '6': 'relatorios', '7': 'educacao',
+        '8': 'dicas', '9': 'backup'
     }
     low = opcoes_principais.get(low, low)
 
@@ -771,6 +808,7 @@ def process_command(phone, message):
     if low in ('receitas','despesas','dívidas','dividas','minhas dívidas','minhas dividas'):
         tipo = 'receita' if low == 'receitas' else ('despesa' if low == 'despesas' else 'divida')
         MENU_CONTEXTS[phone] = tipo
+        MENU_VIEWS[phone] = 'menu'
         return _menu_secao(tipo)
 
     if low in ('cadastrar_receita', 'cadastrar_despesa', 'cadastrar_divida'):
@@ -1055,4 +1093,6 @@ if __name__ == "__main__":
         raise SystemExit("Defina FINCONECTA_API_TOKEN antes de iniciar a API.")
     if not ALLOWED_PHONES:
         raise SystemExit("Defina FINCONECTA_ALLOWED_PHONES com pelo menos um telefone autorizado.")
+    print(f"[CONFIG] Token Flask carregado: {'SIM' if API_TOKEN else 'NAO'} ({len(API_TOKEN)} caracteres)")
+    print(f"[CONFIG] Telefones autorizados: {len(ALLOWED_PHONES)}")
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5001")), debug=False)

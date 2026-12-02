@@ -1,24 +1,12 @@
-Importante
+1- Ligar os containers Docker
+PostgreSQL, Redis, Evolution API e n8n.
 
-Caso queira resetar o banco de dados 
-Remove-Item .\finconecta.db
+2- Configurar as variáveis no PowerShell
+$env:FINCONECTA_ALLOWED_PHONES = "553788539687,553791997774,553791485291"
+$env:FINCONECTA_API_TOKEN = "52f17f9cd7d504823b9925020b417991834f742a74be1a441c62741effd28d69"
 
-abrir o powershell para execultar 
-.\.venv\Scripts\python.exe main.py
-
-Ligar o servidor
-docker start evolution_postgres
-docker start evolution_api
-docker start n8n
-
-Caso queira adicionar novos numeros
-$env:FINCONECTA_ALLOWED_PHONES = "553788539687,553788119634"
-$env:FINCONECTA_API_TOKEN = "FinConecta_2026_MinhaChave_Segura_789!xK9
-
-Ligar API do WhasApp
+3- Iniciar a API do WhatsApp
 .\.venv\Scripts\python.exe whatsapp_api.py
 
-
-abrir o powershell para execultar o n8n
-python whatsapp_api.py
-
+4- Iniciar o sistema principal
+.\.venv\Scripts\python.exe main.py
